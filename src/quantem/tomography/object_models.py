@@ -1154,7 +1154,7 @@ class ObjectGaussianSplat(BaseConstraints[ObjConstraintParams.ObjSplatConstraint
         # chapter 10 (2026-11-03): an optional per-atom integer tag (N,) that follows the atoms through every
         # re-indexing (prune, merge, add, split, clone all go through ``_rebuild``; kept rows keep their tag, new
         # rows get -1). None (the default) = no tags, nothing tracked. The candidate-classifier bookkeeping stores
-        # the add iteration of every unconfirmed classifier-added atom here.
+        # the add iteration of every unconfirmed classifier-added atom here, and -2 for a confirmed one (step 6, 2026-11-04).
         self._atom_tags: torch.Tensor | None = None
 
     # region --- factories ---

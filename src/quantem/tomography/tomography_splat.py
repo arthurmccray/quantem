@@ -35,7 +35,21 @@ from quantem.tomography.tomography_base import TomographyBase
 from quantem.tomography.tomography_context import ReconstructionContext
 from quantem.tomography.tomography_opt import TomographyOpt
 
-__all__ = ["AtomPrior", "PriorSchedule", "DensifyParams", "TomographySplat"]
+__all__ = [
+    "AtomPrior",
+    "PriorSchedule",
+    "DensifyParams",
+    "PoissonWeightedL2Loss",
+    "TomographySplat",
+    "intensity_nonlinear",
+]
+
+# chapter 10 atom tags (``ObjectGaussianSplat._atom_tags``): >= 0 = an unjudged classifier add (its add iteration), -1 = an
+# ordinary atom, _TAG_CONFIRMED = a classifier add the data confirmed (an ordinary atom in every rule except the amplitude
+# prune with ``cand_prune_confirmed_ref="established"``; step 6, 2026-11-04)
+_TAG_CONFIRMED = -2
+# chapter 10 step 8: cap of the per-pass position / value lists of the classifier records (was 200)
+_REC_MAX = 100_000
 
 
 class AtomPrior(Protocol):
@@ -53,6 +67,45 @@ class AtomPrior(Protocol):
 
 
 ScheduleValue = float | tuple[float, float] | Callable[[int, int], float]
+
+
+class PoissonWeightedL2Loss(torch.nn.Module):
+    """Shot-noise-whitened squared residual, ``loss_type="poisson_l2"`` (chapter 09 step 9).
+
+    ``mean_i (pred_i - target_i)^2 * v_bar / Var_i`` with ``Var_i`` the Poisson variance of pixel ``i`` in the
+    dataset's normalised units (:func:`quantem.core.ml.splat.densify.pixel_variance`: ``clamp(pred, 0) / k +
+    min_counts / k^2``, ``k = intensity_scale * dose * sampling^2`` counts per normalised unit) evaluated at the
+    model and DETACHED. With the weights held fixed during each step the gradient is proportional to that of the
+    Poisson log-likelihood, so the fit's fixed point is the Poisson maximum-likelihood estimate (re-weighted least
+    squares). ``v_bar`` is a constant scale (see ``TomographySplat._poisson_l2_loss``) so that the loss equals the
+    plain mean squared residual when every pixel has the same variance.
+    """
+
+    MIN_COUNTS = 0.25  # count^2 floor of the variance, as pixel_variance's default
+
+    def __init__(self, intensity_scale: float, dose_e_per_A2: float, sampling: float, v_bar: float,
+                 min_counts: float = MIN_COUNTS):  # fmt: skip
+        super().__init__()
+        self.intensity_scale, self.dose, self.sampling = float(intensity_scale), float(dose_e_per_A2), float(sampling)
+        self.v_bar, self.min_counts = float(v_bar), float(min_counts)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        from quantem.core.ml.splat.densify import pixel_variance
+
+        var = pixel_variance(pred.detach(), self.intensity_scale, self.dose, self.sampling, min_counts=self.min_counts)
+        return torch.mean((pred - target) ** 2 * (self.v_bar / var))
+
+
+def intensity_nonlinear(x: torch.Tensor, beta: float, x1: float | torch.Tensor) -> torch.Tensor:
+    """The calibrated non-linear image model of chapter 11 step 5: ``f(x) = x * (1 + beta * x / x1)``.
+
+    ``x`` is the linear (summed-Gaussian) render, ``x1`` the peak of one isolated atom in the same units, so ``beta`` is
+    dimensionless and independent of the dose and the intensity scale: a column whose linear peak is ``n`` single-atom
+    peaks is brightened by ``1 + beta * n`` at its peak (thick columns gain more than the atom count, as in multislice
+    HAADF). ``beta = 0`` returns ``x`` itself. Differentiable in ``x`` (``df/dx = 1 + 2 beta x / x1``)."""
+    if beta == 0.0:
+        return x
+    return x * (1.0 + float(beta) * x / x1)
 
 
 def _schedule_value(spec: ScheduleValue, it: int, num_iter: int, anneal_frac: float) -> float:
@@ -100,6 +153,17 @@ class PriorSchedule:
         (first call ``max(sigma)``); see ``sigma_at``.
     sigma_pull_scale : float
         The factor ``c`` of the "pull" mode (the pull underestimates the true error of a conservative denoiser).
+    data_norm : {"mean", "per_atom"}
+        "mean" (default): ``lam`` weighs the prior against the data term as it is, the mean squared residual over
+        all pixels of all tilt images. "per_atom": ``lam`` is multiplied once, at the first prior application, by
+        ``q / data_norm_ref`` with ``q = M * a / (H * W)`` (``M`` the mean image mass of the fitted tilts and ``a``
+        the median atom amplitude, both in the fit's normalised units x Angstrom^2; ``H * W`` pixels per image).
+        ``q`` is proportional to the data term's per-atom stiffness times the atom count, so the same ``lam`` is
+        the same prior-to-data stiffness ratio on every particle size and dose. Needs ``mode="loss"`` and
+        ``lam_mode="absolute"``.
+    data_norm_ref : float
+        The ``q`` at which "per_atom" leaves ``lam`` unchanged: 5.4e-3 = the 401-atom gold octahedron, 0.25 Å
+        pixels, 128 x 128 images, 29 tilts, 1e5 e/Å^2 per image (chapter 09 step 7).
     """
 
     every: int = 10
@@ -135,6 +199,9 @@ class PriorSchedule:
     # history); the first call (no previous pull) uses ``max(sigma)``. Needs a tuple ``sigma``; lam / fade / stop untouched.
     sigma_mode: Literal["clock", "pull"] = "clock"
     sigma_pull_scale: float = 1.0
+    # chapter 09 step 7 (2026-11-04): per-atom normalisation of lam against the data term (see the docstring)
+    data_norm: Literal["mean", "per_atom"] = "mean"
+    data_norm_ref: float = 5.4e-3
 
     def sigma_at(
         self, it: int, num_iter: int, last_pull_rms_coord: float | None = None
@@ -290,6 +357,23 @@ class DensifyParams:
     cand_block_radius: float = 1.0  # Angstrom; a candidate this close to a site the data rejected (an add judged too weak,
     # or one that left the box before it was judged) is not proposed again (otherwise the add model re-adds the same
     # rejected site every pass); 0 disables
+    # --- chapter 10 step 6 (2026-11-04): two bookkeeping fixes of the classifier add / confirm loop. Inert at the defaults. ---
+    cand_prune_confirmed_ref: Literal["prune_reference", "established"] = "prune_reference"  # the amplitude-prune bar for a
+    # classifier-added atom the data confirmed (tag _TAG_CONFIRMED): "prune_reference" = the bar of every atom
+    # (prune_amplitude_frac x the prune reference, i.e. the running maximum with prune_reference="max_median"; a 0.3 x add
+    # confirmed at 0.3-0.6 x the median is then pruned right after its confirmation and re-added: the add / confirm / prune
+    # loop); "established" = prune_amplitude_frac x the established median amplitude (``_established_median``, the
+    # reference of the confirmation itself). Every other atom keeps the usual bar.
+    cand_block_iters: int = 0  # a site the data rejected is blocked (``cand_block_radius``) for this many iterations after
+    # its rejection, then may be proposed again; 0 = blocked for the rest of the fit
+    # --- chapter 10 step 8 (2026-11-04): the remove classifier on bright atoms (a vacancy filled by a full-brightness atom is
+    # never below the amplitude cap). Inert at the defaults. ---
+    # > 0: in the classifier removal, atoms with p_real < this are removed whatever their amplitude (same cap
+    # ``cand_rm_max_frac``, lowest p first; unconfirmed classifier adds still left to the data); 0 = off
+    cand_rm_bright_p: float = 0.0
+    # the bright removal only for atoms with at least this many neighbours within 1.2 x ``cand_rm_model.d1``
+    # (interior sites); 0 = any atom
+    cand_rm_bright_min_coord: int = 0
 
     @classmethod
     def v2(cls, **kwargs) -> "DensifyParams":
@@ -346,6 +430,13 @@ class TomographySplat(TomographyOpt, TomographyBase):
         self._prior_history: list[dict[str, float]] = []
         self._snapshots: list[dict] = []
         self._lam_scale: float | None = None
+        self._data_norm: dict | None = None  # chapter 09 step 7: PriorSchedule.data_norm="per_atom" factor, fixed at its first use
+        self._data_weight: dict | None = None  # chapter 09 step 9: loss_type="poisson_l2" constants, fixed at its first use
+        self._intensity_beta: float = 0.0  # chapter 11 step 5: reconstruct(intensity_nonlinear=beta); 0 = the linear model
+        self._intensity_x1_last: float | None = None
+        # chapter 11 step 10: reconstruct(learn_tilt_scale=True) learns one brightness factor per tilt image, exp(s_t - mean s)
+        self._tilt_log_scale: torch.Tensor | None = None
+        self._tilt_scale_opt: torch.optim.Optimizer | None = None
         self._energy_term_history: list[dict[str, float]] = []  # round 5 step 4: the energy term beside the prior
         self._lam_scale_energy: float | None = None
         return self
@@ -414,12 +505,111 @@ class TomographySplat(TomographyOpt, TomographyBase):
     ) -> float:
         """||d L_data / d positions|| over all tilts (for the relative prior weight)."""
         target, rot, shifts = self.dset.batch(None)
-        pred = self.obj_model.forward(
-            rot, shifts, image_shape, sampling, None, window_sigmas, tilt_chunk
-        )
+        pred = self._render(rot, shifts, image_shape, sampling, None, window_sigmas, tilt_chunk)
         data_loss = loss_func(pred, target)
         (g,) = torch.autograd.grad(data_loss, self.obj_model._positions, allow_unused=True)
         return 0.0 if g is None else float(g.norm())
+
+    @property
+    def intensity_model(self) -> dict:
+        """Chapter 11 step 5: the image model in use, ``{"beta", "x1_last", "form"}`` (``beta = 0`` = linear)."""
+        return {"beta": self._intensity_beta, "x1_last": self._intensity_x1_last,
+                "form": "f(x) = x * (1 + beta * x / x1), x1 = median amplitude / (2 pi median sigma^2) (detached)"}  # fmt: skip
+
+    @torch.no_grad()
+    def _single_atom_peak(self) -> torch.Tensor:
+        """``x1``: the rendered peak of one isolated atom of median amplitude and median width (image units)."""
+        obj = self.obj_model
+        sig = obj.sigmas.detach().median()
+        return obj.amplitudes.detach().median() / (2.0 * math.pi * sig * sig)
+
+    def _apply_intensity_nonlinear(self, x: torch.Tensor) -> torch.Tensor:
+        """``f(x)`` of :func:`intensity_nonlinear` with this fit's ``beta`` and the current ``x1`` (identity at beta 0)."""
+        if self._intensity_beta == 0.0:
+            return x
+        x1 = self._single_atom_peak()
+        self._intensity_x1_last = float(x1)
+        return intensity_nonlinear(x, self._intensity_beta, x1)
+
+    def _render(self, rot, shifts, image_shape, sampling, tilt_idx, window_sigmas, tilt_chunk) -> torch.Tensor:
+        """The model image the data term sees: the splat render through the image model ``f`` (linear by default)."""
+        pred = self.obj_model.forward(rot, shifts, image_shape, sampling, tilt_idx, window_sigmas, tilt_chunk)
+        pred = self._apply_intensity_nonlinear(pred)
+        if self._tilt_log_scale is not None:  # chapter 11 step 10: one brightness per tilt image (None = off)
+            f = self._tilt_factors()
+            pred = pred * (f if tilt_idx is None else f[tilt_idx])[:, None, None]
+        return pred
+
+    def _tilt_factors(self) -> torch.Tensor:
+        """``exp(s_t - mean_t s_t)`` over the fitted tilts: the per-tilt brightness, geometric mean 1 so it cannot trade
+        with the atom amplitudes."""
+        s = self._tilt_log_scale
+        return (s - s.mean()).exp()
+
+    @property
+    def tilt_scale(self) -> np.ndarray | None:
+        """Chapter 11 step 10: the learned per-tilt brightness factors (geometric mean 1), or None when not learned."""
+        if self._tilt_log_scale is None:
+            return None
+        with torch.no_grad():
+            return self._tilt_factors().cpu().numpy().astype(np.float64)
+
+    @torch.no_grad()
+    def _data_norm_factor(self, schedule: PriorSchedule, it: int) -> float:
+        """The ``data_norm="per_atom"`` factor ``q / schedule.data_norm_ref``, ``q = M * a / (H * W)``: computed at the
+        first call (the first prior application; the atoms' amplitudes are fitted by then) and fixed for the rest of
+        the fit. ``M`` = mean over the fitted tilts of the image sum x sampling^2, ``a`` = median atom amplitude
+        (normalised units x Angstrom^2, as ``ObjectGaussianSplat.from_dataset``). Recorded in ``data_norm``."""
+        if self._data_norm is None:
+            target, _, _ = self.dset.batch(None)
+            s = float(self.dset.sampling)
+            h, w = self.dset.image_shape
+            mass = float(target.sum(dim=(1, 2)).mean()) * s * s
+            a_med = float(self.obj_model.amplitudes.median())
+            q = mass * a_med / (h * w)
+            self._data_norm = {
+                "mode": "per_atom", "iteration": int(it), "q": q, "q_ref": float(schedule.data_norm_ref),
+                "factor": q / float(schedule.data_norm_ref), "image_mass": mass, "amplitude_median": a_med,
+                "image_hw": [int(h), int(w)], "num_tilts": int(target.shape[0]), "num_atoms": int(self.obj_model.num_atoms),
+                "atoms_from_mass": mass / a_med if a_med > 0 else float("nan"),
+            }
+        return float(self._data_norm["factor"])
+
+    @property
+    def data_norm(self) -> dict | None:
+        """The ``data_norm="per_atom"`` record (``q``, ``q_ref``, ``factor`` and its inputs), ``None`` in "mean" mode."""
+        return self._data_norm
+
+    @property
+    def data_weight(self) -> dict | None:
+        """The ``loss_type="poisson_l2"`` record (``k``, ``v_bar``, ``min_counts`` and their inputs), ``None`` otherwise."""
+        return self._data_weight
+
+    @torch.no_grad()
+    def _poisson_l2_loss(self) -> "PoissonWeightedL2Loss":
+        """The ``loss_type="poisson_l2"`` data term. Its constants come from the data alone and are fixed at the first
+        call, so every ``reconstruct`` chunk of one fit uses the same loss. ``v_bar = sum d^2 / sum (d^2 / Var(d))`` over
+        all fitted tilts (``d`` clamped at 0): the variance at the intensity-weighted mean pixel, so that with a uniform
+        variance the loss equals the plain mean squared residual."""
+        from quantem.core.ml.splat.densify import pixel_variance
+
+        dose = self.dset.dose_e_per_A2
+        if dose is None:
+            raise ValueError("loss_type='poisson_l2' needs the dataset dose (dose_e_per_A2)")
+        if self._data_weight is None:
+            min_counts = PoissonWeightedL2Loss.MIN_COUNTS
+            s = float(self.dset.sampling)
+            scale = float(self.dset.intensity_scale)
+            target, _, _ = self.dset.batch(None)
+            d = torch.clamp(target, min=0.0)
+            d2 = d * d
+            v_bar = float(d2.sum() / (d2 / pixel_variance(d, scale, dose, s, min_counts=min_counts)).sum())
+            self._data_weight = {
+                "mode": "poisson_l2", "k": scale * float(dose) * s * s, "v_bar": v_bar, "min_counts": min_counts,
+                "intensity_scale": scale, "dose_e_per_A2": float(dose), "sampling": s,
+            }
+        w = self._data_weight
+        return PoissonWeightedL2Loss(w["intensity_scale"], w["dose_e_per_A2"], w["sampling"], w["v_bar"], w["min_counts"])
 
     def _apply_energy_prior(
         self,
@@ -509,7 +699,7 @@ class TomographySplat(TomographyOpt, TomographyBase):
 
         def render():
             target, rot, shifts = self.dset.batch(None)
-            pred = obj.forward(rot, shifts, image_shape, sampling, None, window_sigmas, tilt_chunk)
+            pred = self._render(rot, shifts, image_shape, sampling, None, window_sigmas, tilt_chunk)
             return target, rot, shifts, pred
 
         def variance(pred):
@@ -563,10 +753,29 @@ class TomographySplat(TomographyOpt, TomographyBase):
                 in_box = prune_mask(amp, obj._positions.detach(), -math.inf,
                                     obj.box_half if params.prune_outside_box else None)  # fmt: skip
                 crec["n_prune_exempt_unjudged"] = int((unj & ~keep & in_box).sum())
+                # step 6: confirmed classifier adds (tag _TAG_CONFIRMED); with cand_prune_confirmed_ref="established" they
+                # are held to prune_amplitude_frac x the established median (the confirmation's reference) instead
+                if params.cand_prune_confirmed_ref not in ("prune_reference", "established"):
+                    raise ValueError(f"cand_prune_confirmed_ref {params.cand_prune_confirmed_ref!r}")
+                conf = (tags == _TAG_CONFIRMED).to(keep.device)
+                crec["n_confirmed_present"] = int(conf.sum())
+                crec["prune_ref"] = ref
+                if params.cand_prune_confirmed_ref == "established" and bool(conf.any()):
+                    ref_c = float(self._established_median(amp))
+                    keep_c = prune_mask(amp, obj._positions.detach(), float(params.prune_amplitude_frac * ref_c),
+                                        obj.box_half if params.prune_outside_box else None)  # fmt: skip
+                    crec["prune_ref_confirmed"] = ref_c
+                    crec["n_confirmed_saved"] = int((conf & keep_c & ~keep).sum())  # kept that the usual bar would prune
+                    crec["n_confirmed_extra_pruned"] = int((conf & ~keep_c & keep).sum())  # the reverse (ref_c > ref)
+                    keep = torch.where(conf, keep_c, keep)
+                crec["n_pruned_confirmed"] = int((conf & ~keep).sum())
+                crec["positions_pruned_confirmed_A"] = [
+                    [round(c, 3) for c in row] for row in obj._positions.detach()[conf & ~keep][:200].tolist()
+                ]
                 keep = keep | (unj & in_box)
                 lost = ~keep & unj
                 crec["n_pruned_unjudged"] = int(lost.sum())
-                self._remember_rejected(obj._positions.detach()[lost])
+                self._remember_rejected(obj._positions.detach()[lost], it)
             out["pruned"] = obj.prune(keep)
         if need_render:
             target, rot, shifts, pred = render()
@@ -663,6 +872,8 @@ class TomographySplat(TomographyOpt, TomographyBase):
                     image_shape,
                     obj.window_radius(sampling, window_sigmas),
                 )
+                # chapter 11 step 5: one isolated atom as the data term sees it
+                one = self._apply_intensity_nonlinear(one)
                 if whiten_add:
                     one = one / sd
                 ref_resp = bs_filter(backproject_images(one, rot, shifts, sampling, vol_shape, v).cpu())
@@ -845,7 +1056,8 @@ class TomographySplat(TomographyOpt, TomographyBase):
     def _cand_confirm(self, it: int, params: DensifyParams, crec: dict) -> None:
         """Judge the classifier-added atoms added ``cand_confirm_iters`` or more iterations ago: below
         ``cand_confirm_amp_frac`` x the established median amplitude they are removed (rejected by the data), else
-        confirmed (their tag is cleared and they are ordinary atoms from then on)."""
+        confirmed (their tag becomes _TAG_CONFIRMED and they are ordinary atoms from then on, except for the amplitude
+        prune with ``cand_prune_confirmed_ref="established"``)."""
         obj = self.obj_model
         tags = getattr(obj, "_atom_tags", None)
         crec.update({"n_confirmed": 0, "n_rejected_data": 0, "amp_rel_confirmed": [], "amp_rel_rejected": []})
@@ -868,18 +1080,21 @@ class TomographySplat(TomographyOpt, TomographyBase):
                 "positions_rejected_A": [[round(c, 3) for c in row] for row in obj._positions.detach()[reject][:200].tolist()],
             }
         )
-        tags[confirm] = -1
-        self._remember_rejected(obj._positions.detach()[reject])
+        tags[confirm] = _TAG_CONFIRMED  # an ordinary atom from now on, marked for cand_prune_confirmed_ref (step 6)
+        self._remember_rejected(obj._positions.detach()[reject], it)
         obj.prune(~reject)
 
-    def _remember_rejected(self, pos: torch.Tensor) -> None:
-        """Sites the data rejected (judged too weak, or pruned before judged), so the add model does not propose them
-        again (``cand_block_radius``)."""
+    def _remember_rejected(self, pos: torch.Tensor, it: int) -> None:
+        """Sites the data rejected (judged too weak, or pruned before judged) and the iteration of the rejection, so the
+        add model does not propose them again (``cand_block_radius``; for ``cand_block_iters`` iterations when > 0)."""
         if pos.shape[0] == 0:
             return
         prev = getattr(self, "_cand_rejected_sites", None)
         new = pos.detach().float().cpu()
+        new_it = torch.full((new.shape[0],), int(it), dtype=torch.long)
         self._cand_rejected_sites = new if prev is None else torch.cat([prev, new])
+        prev_it = getattr(self, "_cand_rejected_iters", None)
+        self._cand_rejected_iters = new_it if prev_it is None else torch.cat([prev_it, new_it])
 
     @torch.no_grad()
     def _classifier_add(self, it: int, params: DensifyParams, extra: torch.Tensor | None, crec: dict) -> int:
@@ -906,6 +1121,11 @@ class TomographySplat(TomographyOpt, TomographyBase):
         crec.update({"n_candidates": int(cpos.shape[0]), "n_from_residual": int(from_res.sum()),
                      "n_under": int(cs.n_under), "generator_s": t1 - t0, "n_blocked": 0})  # fmt: skip
         blocked = getattr(self, "_cand_rejected_sites", None)
+        if blocked is not None and params.cand_block_iters > 0:  # step 6: a rejection blocks its site for a while only
+            active = (it - self._cand_rejected_iters) < int(params.cand_block_iters)
+            crec["n_block_sites_active"] = int(active.sum())
+            crec["n_block_sites_expired"] = int((~active).sum())
+            blocked = blocked[active] if bool(active.any()) else None
         if blocked is not None and params.cand_block_radius > 0 and cpos.shape[0]:
             ok = torch.cdist(cpos.float(), blocked.to(cpos.device)).min(dim=1).values > params.cand_block_radius
             crec["n_blocked"] = int((~ok).sum())
@@ -923,7 +1143,8 @@ class TomographySplat(TomographyOpt, TomographyBase):
             acc = acc[: max(1, int(params.max_add_frac * obj.num_atoms))]
         crec["p_hist_edges"] = [0.0, 1.0, 10]
         crec["p_hist_candidates"] = [int(v) for v in torch.histc(p.float(), bins=10, min=0.0, max=1.0).tolist()]
-        crec["p_added"] = self._short(p[acc])
+        # step 8: the p and position lists complete (were 200 per pass; records only)
+        crec["p_added"] = self._short(p[acc], n_max=_REC_MAX)
         crec["from_residual_added"] = int(from_res.to(p.device)[acc].sum())
         if acc.numel() == 0:
             return 0
@@ -932,7 +1153,8 @@ class TomographySplat(TomographyOpt, TomographyBase):
         n0 = obj.num_atoms
         if getattr(obj, "_atom_tags", None) is None:
             obj._atom_tags = torch.full((n0,), -1, dtype=torch.long, device=x.device)
-        crec["positions_added_A"] = [[round(c, 3) for c in row] for row in cpos[acc][:200].tolist()]
+        pa = cpos[acc][:_REC_MAX].tolist()
+        crec["positions_added_A"] = [[round(c, 3) for c in r] for r in pa]
         n = obj.add_atoms(cpos[acc], amplitude=amp, sigma=sig)
         obj._atom_tags[n0:] = it
         crec["n_added"] = n
@@ -943,7 +1165,10 @@ class TomographySplat(TomographyOpt, TomographyBase):
     def _classifier_remove(self, it: int, params: DensifyParams, crec: dict) -> int:
         """Remove the atoms the remove model calls spurious (p_real < ``cand_p_rm``) AND that the data hold weakly
         (amplitude < ``cand_rm_amp_frac`` x the established median), at most ``cand_rm_max_frac`` of the atoms per pass,
-        lowest p first; unconfirmed classifier adds are left to the data. Returns the number removed."""
+        lowest p first; unconfirmed classifier adds are left to the data. With ``cand_rm_bright_p`` > 0 (step 8) also the
+        atoms with p_real < ``cand_rm_bright_p`` whatever their amplitude, if they have at least
+        ``cand_rm_bright_min_coord`` neighbours within 1.2 d1 (same cap; each logged in ``bright_removed``). Returns the
+        number removed."""
         obj, model = self.obj_model, params.cand_rm_model
         if model is None:
             raise ValueError("prune_method='classifier' needs cand_rm_model")
@@ -960,8 +1185,46 @@ class TomographySplat(TomographyOpt, TomographyBase):
         est = self._established_mask()
         if est is not None:
             marked = marked & est.to(marked.device)
+        bright = torch.zeros_like(marked)
+        coord = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+        if params.cand_rm_bright_p > 0:
+            # record first (before this pass's removals): which earlier bright removals have an atom again
+            self._bright_sites_record(x, crec)
+            # step 8: confident spurious atoms the amplitude cap protects (a vacancy filled at full
+            # brightness); only those the usual rule does not mark
+            bright = (p < params.cand_rm_bright_p) & ~(low_p & low_amp)
+            if est is not None:
+                bright = bright & est.to(bright.device)
+            idx = torch.nonzero(bright).reshape(-1)
+            if idx.numel():
+                # neighbours within 1.2 d1 (minus the atom itself)
+                d = torch.cdist(x[idx].float(), x.float())
+                coord[idx] = (d < 1.2 * float(model.d1)).sum(dim=1) - 1
+                low_c = coord[idx] < int(params.cand_rm_bright_min_coord)
+                crec["n_bright_low_coord"] = int(low_c.sum())  # confident, not interior: kept
+                bright[idx[low_c]] = False
+            marked = marked | bright
         keep = self._cap_removals(~marked, p, params.cand_rm_max_frac)
         removed = ~keep
+        if params.cand_rm_bright_p > 0:
+            rb = removed & bright
+            crec["n_bright_marked"] = int(bright.sum())
+            crec["n_removed_bright"] = int(rb.sum())
+            # every bright removal: x, y, z (A), p_real, amplitude / median, neighbours
+            cols = [x[rb].float(), p[rb, None].float(), rel[rb, None].float(), coord[rb, None].float()]
+            crec["bright_removed"] = [
+                [round(a, 3) for a in r[:3]] + [round(r[3], 4), round(r[4], 3), int(r[5])]
+                for r in torch.cat(cols, 1).tolist()
+            ]
+            if bool(rb.any()):
+                new = x[rb].detach().float().cpu()
+                new_it = torch.full((new.shape[0],), int(it), dtype=torch.long)
+                prev = getattr(self, "_cand_bright_sites", None)
+                prev_it = getattr(self, "_cand_bright_iters", None)
+                if prev is not None:
+                    new, new_it = torch.cat([prev, new]), torch.cat([prev_it, new_it])
+                self._cand_bright_sites, self._cand_bright_iters = new, new_it
+        xr = x[removed][:_REC_MAX].tolist()
         crec.update(
             {
                 "rm_score_s": time.perf_counter() - t0,
@@ -971,12 +1234,24 @@ class TomographySplat(TomographyOpt, TomographyBase):
                 "n_rm_marked": int(marked.sum()),
                 "n_removed_classifier": int(removed.sum()),
                 "rm_capped": bool(int(removed.sum()) < int(marked.sum())),
-                "p_removed": self._short(p[removed]),
-                "amp_rel_removed": self._short(rel[removed]),
-                "positions_removed_A": [[round(c, 3) for c in row] for row in x[removed][:200].tolist()],
+                # step 8: complete lists (were capped at 200 per pass; records only, no decision reads them)
+                "p_removed": self._short(p[removed], n_max=_REC_MAX),
+                "amp_rel_removed": self._short(rel[removed], n_max=_REC_MAX),
+                "positions_removed_A": [[round(c, 3) for c in row] for row in xr],
             }
         )
         return obj.prune(keep)
+
+    def _bright_sites_record(self, x: torch.Tensor, crec: dict) -> None:
+        """Record only (step 8): for every site of an earlier bright removal, the distance to the nearest current atom
+        (in removal order), and how many have an atom within 1 A again (re-added by the add model, or any other rule)."""
+        sites = getattr(self, "_cand_bright_sites", None)
+        if sites is None or x.shape[0] == 0:
+            return
+        d = torch.cdist(sites.to(x.device).float(), x.float()).min(dim=1).values
+        crec["bright_sites_nearest_A"] = [round(float(v), 3) for v in d.tolist()]
+        crec["bright_sites_removed_at"] = [int(v) for v in self._cand_bright_iters.tolist()]
+        crec["n_bright_sites_reoccupied"] = int((d < 1.0).sum())
 
     @torch.no_grad()
     def _energy_vet_candidates(self, it: int, params: DensifyParams, cand: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -1142,7 +1417,7 @@ class TomographySplat(TomographyOpt, TomographyBase):
         scheduler_params: dict | None = None,
         obj_constraints: dict | ObjConstraintsType | None = None,
         dset_constraints: dict | DatasetConstraintsType | None = None,
-        loss_type: Literal["l2", "l1", "smooth_l1", "charbonnier"] = "l2",
+        loss_type: Literal["l2", "l1", "smooth_l1", "charbonnier", "poisson_l2"] = "l2",
         loss_func_kwargs: dict = {},
         grad_clip: float | None = None,
         window_sigmas: float = 4.0,
@@ -1160,6 +1435,9 @@ class TomographySplat(TomographyOpt, TomographyBase):
         pose_l1: tuple[float, float] = (0.0, 0.0),
         energy_prior=None,
         energy_schedule: PriorSchedule | None = None,
+        intensity_nonlinear: float = 0.0,
+        learn_tilt_scale: bool = False,
+        tilt_scale_lr: float = 1e-2,
     ) -> Self:
         """
         Fit the atoms (and poses) to the tilt series.
@@ -1172,6 +1450,9 @@ class TomographySplat(TomographyOpt, TomographyBase):
             Tilts rendered per optimizer step; ``None`` renders all tilts in one step.
         learn_pose : bool
             Optimize the dataset pose parameters (shifts, z1/z3, dtilt as enabled on the dataset).
+        loss_type : str
+            The data term: "l2" (default, mean squared residual) or another name of ``get_loss_module``;
+            "poisson_l2" = :class:`PoissonWeightedL2Loss` (needs ``dose_e_per_A2`` on the dataset; ``data_weight``).
         prior, prior_schedule
             A clean-structure estimator and its schedule; the target is refreshed every
             ``prior_schedule.every`` iterations and enters the loss through the object model.
@@ -1196,7 +1477,27 @@ class TomographySplat(TomographyOpt, TomographyBase):
             "loss" mode): ``lam * E(x)`` enters the loss as a constant gradient refreshed every
             ``energy_schedule.every`` iterations, and the quadratic target of ``prior`` is kept. ``None``
             (the default) = no second term. Records in :attr:`energy_term_history`.
+        intensity_nonlinear : float
+            Chapter 11 step 5: ``beta`` of the non-linear image model :func:`intensity_nonlinear`, applied to every
+            render the data term, the bookkeeping and :meth:`render_all` see: ``f(x) = x * (1 + beta * x / x1)``, ``x1``
+            = the peak of one atom of median amplitude and width (detached, re-read at every render). 0 (the default) =
+            the linear model, bit for bit. Kept for later :meth:`render_all` calls; record in :attr:`intensity_model`.
+        learn_tilt_scale, tilt_scale_lr
+            Chapter 11 step 10: learn one positive brightness factor per tilt image, ``exp(s_t - mean_t s_t)`` (Adam,
+            ``tilt_scale_lr``, ``s`` starts at 0), multiplying every render the data term, the bookkeeping and
+            :meth:`render_all` see. The mean of ``s`` over the fitted tilts is pinned to 0 so the factors cannot trade
+            with the atom amplitudes. False (the default) = no factor, bit for bit; once learned, the factors are kept
+            (and applied, frozen) in later calls with ``learn_tilt_scale=False``. Read them in :attr:`tilt_scale`.
         """
+        self._intensity_beta = float(intensity_nonlinear)
+        if learn_tilt_scale:
+            if self._tilt_log_scale is None:
+                self._tilt_log_scale = torch.zeros(
+                    self.dset.num_tilts, device=self.device, dtype=torch.float32, requires_grad=True
+                )
+            if self._tilt_scale_opt is None or self._tilt_scale_opt.param_groups[0]["lr"] != float(tilt_scale_lr):
+                self._tilt_scale_opt = torch.optim.Adam([self._tilt_log_scale], lr=float(tilt_scale_lr))
+        tilt_opt = self._tilt_scale_opt if learn_tilt_scale else None
         if reset:
             self.obj_model.reset()
         if optimizer_params is None and not self.obj_model.has_optimizer():
@@ -1223,8 +1524,15 @@ class TomographySplat(TomographyOpt, TomographyBase):
             self.dset.constraints = dset_constraints
         if prior is not None and prior_schedule is None:
             prior_schedule = PriorSchedule()
+        if prior_schedule is not None and prior_schedule.data_norm == "per_atom" and (
+            prior_schedule.mode != "loss" or prior_schedule.lam_mode != "absolute"
+        ):
+            raise ValueError("data_norm='per_atom' needs mode='loss' and lam_mode='absolute'")
 
-        loss_func = get_loss_module(name=loss_type, dtype=self.obj_model.dtype, **loss_func_kwargs)
+        if loss_type == "poisson_l2":  # chapter 09 step 9: the shot-noise-whitened data term
+            loss_func = self._poisson_l2_loss()
+        else:
+            loss_func = get_loss_module(name=loss_type, dtype=self.obj_model.dtype, **loss_func_kwargs)
         image_shape = self.dset.image_shape
         sampling = self.dset.sampling
         T = self.dset.num_tilts
@@ -1250,8 +1558,10 @@ class TomographySplat(TomographyOpt, TomographyBase):
                 idx = perm[b0 : b0 + bs].to(self.device)
                 tilt_idx = None if bs == T else idx
                 self.zero_grad_all()
+                if tilt_opt is not None:
+                    tilt_opt.zero_grad(set_to_none=True)
                 target, rot, shifts = self.dset.batch(tilt_idx)
-                pred = self.obj_model.forward(
+                pred = self._render(
                     rot, shifts, image_shape, sampling, tilt_idx, window_sigmas, tilt_chunk
                 )
                 data_loss = loss_func(pred, target)
@@ -1267,8 +1577,12 @@ class TomographySplat(TomographyOpt, TomographyBase):
                     self._accumulate_position_grad()
                 if grad_clip is not None:
                     params = list(self.obj_model.params) + [p for p in self.dset.parameters()]
+                    if tilt_opt is not None:
+                        params.append(self._tilt_log_scale)
                     torch.nn.utils.clip_grad_norm_(params, max_norm=float(grad_clip))
                 self.step_optimizers()
+                if tilt_opt is not None:
+                    tilt_opt.step()
                 self.obj_model.apply_hard_constraints()
                 total_loss += loss.detach()
                 data_loss_sum += data_loss.detach()
@@ -1356,6 +1670,10 @@ class TomographySplat(TomographyOpt, TomographyBase):
                         lam = lam_raw * self._lam_scale
                     else:
                         lam = lam_raw
+                    if prior_schedule.data_norm == "per_atom":
+                        lam = lam * self._data_norm_factor(prior_schedule, it)
+                    elif prior_schedule.data_norm != "mean":
+                        raise ValueError(f"data_norm must be 'mean' or 'per_atom', got {prior_schedule.data_norm!r}")
                     if prior_schedule.mode != "proximal":
                         self.obj_model.set_prior_target(x_hat, lam)
                     # per-coordinate RMS of the pull (rms over atoms of ||x_hat - x|| / sqrt(3)): the error measure of
@@ -1432,7 +1750,7 @@ class TomographySplat(TomographyOpt, TomographyBase):
                     ):
                         with torch.no_grad():
                             target, rot, shifts = self.dset.batch(None)
-                            pred = self.obj_model.forward(
+                            pred = self._render(
                                 rot, shifts, image_shape, sampling, None, window_sigmas, tilt_chunk
                             )
                         self.logger.log_iter_images_splat(
@@ -1464,10 +1782,10 @@ class TomographySplat(TomographyOpt, TomographyBase):
     def render_all(
         self, window_sigmas: float = 4.0, tilt_chunk: int | None = None
     ) -> torch.Tensor:
-        """Rendered stack ``(T, H, W)`` at the current atoms and poses (no grad)."""
+        """Rendered stack ``(T, H, W)`` at the current atoms and poses (no grad), through the image model ``f``."""
         with torch.no_grad():
             target, rot, shifts = self.dset.batch(None)
-            return self.obj_model.forward(
+            return self._render(
                 rot,
                 shifts,
                 self.dset.image_shape,

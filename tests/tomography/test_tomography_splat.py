@@ -1,13 +1,20 @@
 """Tests for ``quantem.tomography.tomography_splat``: the Gaussian-splat reconstruction loop,
 the prior hook and schedule, and the lite wrapper. All CPU and tiny."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
 
 from quantem.core.ml.splat import render_projections, window_radius_for
 from quantem.tomography.tomography_lite import TomographyLiteSplat
-from quantem.tomography.tomography_splat import DensifyParams, PriorSchedule
+from quantem.tomography.tomography_splat import (
+    DensifyParams,
+    PoissonWeightedL2Loss,
+    PriorSchedule,
+    intensity_nonlinear,
+)
 from quantem.tomography.utils import pose_to_rotations
 
 SAMPLING = 0.5
@@ -285,7 +292,7 @@ def test_densify_noise_aware_add_threshold_rejects_shot_noise(five_atom_series):
     assert added[4.0] == 0, f"the noise-aware bar must reject them, added {added[4.0]}"
 
 
-def test_prior_lam_relative_live_is_remeasured_each_application(five_atom_series):
+def test_prior_lam_relative_live_per_atom_data_norm_and_poisson_l2(five_atom_series):
     gt, tilts, imgs = five_atom_series
     lams = {}
     for mode in ("relative", "relative_live"):
@@ -303,6 +310,85 @@ def test_prior_lam_relative_live_is_remeasured_each_application(five_atom_series
     assert len(set(lams["relative_live"])) > 1, (
         "live mode must re-measure the scale as the fit moves"
     )
+    # chapter 09 step 7: data_norm="per_atom" multiplies the absolute lam once by q / data_norm_ref with
+    # q = (mean image mass x sampling^2) x (median amplitude) / (H x W); "mean" (the default) leaves lam as given
+    amp = 0.02  # amplitudes frozen (amplitude_lr 0) so the median at the first application is known
+    for norm in ("mean", "per_atom"):
+        rec = TomographyLiteSplat.from_dataset(
+            imgs, tilts, SAMPLING, init=gt.numpy() + 0.2, sigma_init=SIGMA, amplitude_init=amp, device="cpu", rng=0
+        )
+        sched = PriorSchedule(every=1, t=0.5, lam=0.3, lam_mode="absolute", data_norm=norm, data_norm_ref=1e-3)
+        rec.reconstruct(num_iter=3, learn_pose=False, amplitude_lr=0.0, prior=_CountingPrior(), prior_schedule=sched)
+        mass = float(imgs.sum(axis=(1, 2)).mean()) / rec.dset.intensity_scale * SAMPLING**2
+        factor = mass * amp / (imgs.shape[1] * imgs.shape[2]) / 1e-3 if norm == "per_atom" else 1.0
+        got = [h["lam"] for h in rec.prior_history]
+        assert got == pytest.approx([0.3 * factor] * 3, rel=1e-5), f"{norm}: lam {got}, expected 0.3 x {factor}"
+        assert (rec.data_norm is None) == (norm == "mean"), norm
+    assert rec.data_norm["factor"] == pytest.approx(factor, rel=1e-5) and abs(factor - 1.0) > 0.1
+    with pytest.raises(ValueError, match="per_atom"):
+        rec.reconstruct(num_iter=1, prior=_CountingPrior(),
+                        prior_schedule=PriorSchedule(lam=0.3, lam_mode="relative", data_norm="per_atom"))
+    # chapter 09 step 9: loss_type="poisson_l2" = mean (r^2 * v_bar / Var(model)), Var = clamp(m, 0) / k + 0.25 / k^2 with
+    # k = intensity_scale * dose * sampling^2, v_bar = sum d^2 / sum (d^2 / Var(d)) from the data; needs the dose
+    rec = TomographyLiteSplat.from_dataset(imgs, tilts, SAMPLING, init=gt.numpy() + 0.2, sigma_init=SIGMA, device="cpu", rng=0)
+    assert rec.data_weight is None
+    with pytest.raises(ValueError, match="dose"):
+        rec.reconstruct(num_iter=1, learn_pose=False, loss_type="poisson_l2")
+    rec.dset._dose_e_per_A2 = 1e5
+    target, rot, shifts = rec.dset.batch(None)
+    with torch.no_grad():
+        pred = rec.obj_model.forward(rot, shifts, rec.dset.image_shape, SAMPLING, None, 4.0, None)
+    k = rec.dset.intensity_scale * 1e5 * SAMPLING**2
+    d = target.clamp(min=0.0)
+    v_bar = float((d * d).sum() / (d * d / (d / k + 0.25 / k**2)).sum())
+    want = float(((pred - target) ** 2 * v_bar / (pred.clamp(min=0.0) / k + 0.25 / k**2)).mean())
+    rec.reconstruct(num_iter=1, learn_pose=False, loss_type="poisson_l2")
+    assert rec.consistency_losses[0] == pytest.approx(want, rel=1e-4), "first-step data term"
+    assert rec.data_weight["v_bar"] == pytest.approx(v_bar, rel=1e-5) and rec.data_weight["k"] == pytest.approx(k)
+    # the weights are detached, so the gradient is (2 v_bar / n) x the Poisson negative log-likelihood's (counts k*m, k*d):
+    # the fit's fixed point is the Poisson maximum-likelihood estimate
+    m = (target + 0.05).clamp(min=1e-3).requires_grad_(True)
+    PoissonWeightedL2Loss(rec.dset.intensity_scale, 1e5, SAMPLING, v_bar=0.7, min_counts=0.0)(m, target).backward()
+    nll_grad = k * (1.0 - target / m.detach())
+    torch.testing.assert_close(m.grad, 2 * 0.7 / m.numel() * nll_grad, rtol=1e-4, atol=1e-6 * float(nll_grad.abs().max()))
+    # chapter 11 step 5: the non-linear image model f(x) = x (1 + beta x / x1), x1 = the peak of one median atom
+    # (median amplitude / (2 pi median sigma^2)); beta = 0 is the linear model bit for bit
+    amp = 0.02
+    first, renders = {}, {}
+    for beta in (0.0, 0.3):
+        rec = TomographyLiteSplat.from_dataset(
+            imgs, tilts, SAMPLING, init=gt.numpy() + 0.2, sigma_init=SIGMA, amplitude_init=amp, device="cpu", rng=0
+        )
+        target, rot, shifts = rec.dset.batch(None)
+        with torch.no_grad():
+            lin = rec.obj_model.forward(rot, shifts, rec.dset.image_shape, SAMPLING, None, 4.0, None)
+        x1 = amp / (2 * np.pi * SIGMA**2)  # amplitudes are in normalised image units x A^2
+        rec.reconstruct(num_iter=1, learn_pose=False, intensity_nonlinear=beta)
+        first[beta] = (rec.consistency_losses[0], float(((lin * (1 + beta * lin / x1) - target) ** 2).mean()))
+        renders[beta] = (rec.render_all(), rec.obj_model.forward(rot, shifts, rec.dset.image_shape, SAMPLING, None, 4.0, None))
+    assert first[0.0][0] == pytest.approx(first[0.0][1], rel=1e-5), "beta 0: the plain l2 of the linear render"
+    assert first[0.3][0] == pytest.approx(first[0.3][1], rel=1e-5), "beta 0.3: the l2 of f(linear render)"
+    assert abs(first[0.3][1] / first[0.0][1] - 1) > 1e-3, "the two expected values must be distinguishable at rel 1e-5"
+    assert torch.equal(renders[0.0][0], renders[0.0][1].detach()), "beta 0: render_all = the linear render"
+    obj = rec.obj_model  # beta 0.3, after one step: x1 is re-read from the current median amplitude and width
+    x1_now = float(obj.amplitudes.median() / (2 * np.pi * obj.sigmas.median() ** 2))
+    fwd = renders[0.3][1].detach()
+    torch.testing.assert_close(renders[0.3][0], fwd * (1 + 0.3 * fwd / x1_now))
+    assert rec.intensity_model["beta"] == 0.3 and rec.intensity_model["x1_last"] == pytest.approx(x1_now, rel=1e-6)
+    x = (lin[:2] + 1e-3).requires_grad_(True)
+    intensity_nonlinear(x, 0.3, x1).sum().backward()
+    torch.testing.assert_close(x.grad, 1 + 2 * 0.3 * x.detach() / x1)
+    assert rec.tilt_scale is None, "learn_tilt_scale off (default): no per-tilt factor"
+    # chapter 11 step 10: learn_tilt_scale recovers a known per-tilt brightness (geometric mean 1) with the atoms at the
+    # truth; batch_size < num_tilts exercises the per-batch indexing of the factors
+    c = np.exp(np.linspace(-0.2, 0.25, len(tilts)))
+    c = c / np.exp(np.log(c).mean())
+    rec = TomographyLiteSplat.from_dataset(
+        imgs * c[:, None, None], tilts, SAMPLING, init=gt.numpy(), sigma_init=SIGMA, device="cpu", rng=0
+    )
+    rec.reconstruct(num_iter=150, learn_pose=False, batch_size=3, position_lr=0.0, sigma_lr=0.0, background_lr=0.0,
+                    amplitude_lr=2e-2, learn_tilt_scale=True, tilt_scale_lr=2e-2)
+    np.testing.assert_allclose(rec.tilt_scale, c, rtol=0.02, err_msg="learned per-tilt scale vs the applied one")
 
 
 def test_prior_stop_proximal_mode_and_uniform_reset(five_atom_series):
@@ -771,25 +857,52 @@ def test_data_confirmation_judges_added_atoms_and_the_uniform_reset_leaves_them_
     rec.reconstruct(num_iter=1, learn_pose=False, densify=params, uniform_every=1, uniform_window=(0.5, 2.0))
     c, pos = rec.cand_history[-1], obj.positions
     assert (c["n_confirmed"], c["n_rejected_data"], c["added_at_judged"]) == (1, 1, [0])
-    assert obj.num_atoms == 12 and obj._atom_tags.tolist() == [-1] * 12
+    assert obj.num_atoms == 12 and obj._atom_tags.tolist() == [-1] * 11 + [-2], "the confirmed add keeps a mark (-2)"
     assert np.linalg.norm(pos - site_a, axis=1).min() > 1.0, "the weak atom is rejected by the data"
     assert np.linalg.norm(pos - site_b, axis=1).min() < 0.5, "the strong atom is confirmed"
     assert c["n_blocked"] >= 1 and c["n_added"] == 0, "the rejected site must not be proposed again"
     amps = obj.amplitudes_np
     assert np.ptp(amps) < 1e-6 * amps.mean(), "a confirmed atom takes part in the uniform reset again"
+    # step 6: the confirmed add (site b) and an ordinary atom (the centre) at 0.4 x the median; an early, brighter median makes
+    # the usual prune bar (0.2 x the running maximum) 0.6 x the median
+    with torch.no_grad():
+        med = float(obj._log_amplitudes[:11].median())
+        obj._log_amplitudes[11] = med + np.log(0.4)
+        obj._log_amplitudes[0] = med + np.log(0.4)
+    rec._prune_amp_ref = 3.0 * float(obj.amplitudes.detach().median())
+    p6 = replace(params, prune_amplitude_frac=0.2, prune_reference="max_median", cand_prune_confirmed_ref="established",
+                 cand_block_iters=2)  # fmt: skip
+    rec.reconstruct(num_iter=1, learn_pose=False, densify=p6)  # iteration 3, one after the rejection of site a
+    c, pos = rec.cand_history[-1], obj.positions
+    assert (c["n_confirmed_saved"], c["n_pruned_confirmed"]) == (1, 0), "established: the confirmed add is above 0.2 x its median"
+    assert np.linalg.norm(pos - site_b, axis=1).min() < 0.5, "established: the confirmed add is kept"
+    assert np.linalg.norm(pos - gt[0].numpy(), axis=1).min() > 1.0, "an ordinary atom keeps the usual bar"
+    assert c["n_block_sites_active"] == 1 and c["n_added"] == 0, "site a stays blocked within cand_block_iters"
+    rec.reconstruct(num_iter=1, learn_pose=False, densify=replace(p6, cand_prune_confirmed_ref="prune_reference"))  # iteration 4
+    c, pos = rec.cand_history[-1], obj.positions
+    assert c["n_pruned_confirmed"] == 1, "usual bar: the confirmed add at 0.4 x the median is pruned"
+    assert c["n_block_sites_expired"] == 1, "the block of site a ends cand_block_iters after its rejection"
+    assert c["n_added"] == 2 and obj._atom_tags.tolist()[-2:] == [4, 4], "site a free again, site b re-added after its prune"
+    assert max(np.linalg.norm(pos[-2:] - s, axis=1).min() for s in (site_a, site_b)) < 0.5
 
 
 def test_classifier_remove_needs_low_p_and_low_amplitude_and_respects_the_cap(cubocta_series):
     gt, tilts, imgs = cubocta_series
     s1, s2 = np.array([0.0, 0.0, 5.0]), np.array([5.0, 0.0, 0.0])  # two off-lattice splats
     init = np.vstack([gt.numpy(), s1, s2])  # 15 atoms; atom 1 (real, p_real 0.9) is weak in every case
-    stub = _StubRemoveModel([s1, s2], [0.05, 0.2])
-    for case, s2_weak, max_frac, s2_tag, kept in (
-        ("both spurious atoms weak: both removed", True, None, False, [False, False]),
-        ("s2 at the median amplitude: kept", False, None, False, [False, True]),
-        ("cap 10 % of 15 = 1 removal, lowest p first", True, 0.1, False, [False, True]),
-        ("an unconfirmed classifier add is left to the data", True, None, True, [False, True]),
-    ):
+    # step 8: the centre (12 neighbours, at the median amplitude, p_real 0.05) stands for a bright vacancy fill
+    centre = gt.numpy()[0]
+    stub = _StubRemoveModel([s1, s2, centre], [0.05, 0.2, 0.05])
+    # s2 (p 0.2, at the median) has no neighbour within 1.2 d1
+    bright_kw = dict(cand_rm_bright_p=0.3, cand_rm_bright_min_coord=10)
+    for case, s2_weak, max_frac, s2_tag, bright, kept in (
+        ("both spurious atoms weak: both removed", True, None, False, {}, [False, False, True]),
+        ("s2 at the median amplitude: kept", False, None, False, {}, [False, True, True]),
+        ("cap 10 % of 15 = 1 removal, lowest p first", True, 0.1, False, {}, [False, True, True]),
+        ("an unconfirmed classifier add is left to the data", True, None, True, {}, [False, True, True]),
+        ("bright removal: the centre (12 neighbours) goes, s2 (0) stays", False, None, False, bright_kw,
+         [False, True, False]),
+    ):  # fmt: skip
         rec = TomographyLiteSplat.from_dataset(imgs, tilts, SAMPLING, init=init, sigma_init=SIGMA, device="cpu", rng=0)
         obj = rec.obj_model
         with torch.no_grad():
@@ -797,15 +910,30 @@ def test_classifier_remove_needs_low_p_and_low_amplitude_and_respects_the_cap(cu
                 obj._log_amplitudes[i] -= 1.0  # 0.37 x the median
         if s2_tag:
             obj._atom_tags = torch.tensor([-1] * 14 + [0])
-        rec.reconstruct(num_iter=1, learn_pose=False,
-                        densify=_cls_params(prune_method="classifier", cand_rm_model=stub, cand_rm_max_frac=max_frac))  # fmt: skip
+        dp = _cls_params(
+            prune_method="classifier", cand_rm_model=stub, cand_rm_max_frac=max_frac, **bright
+        )
+        rec.reconstruct(num_iter=1, learn_pose=False, densify=dp)
         pos = obj.positions
-        got = [bool(np.linalg.norm(pos - s, axis=1).min() < 0.3) for s in (s1, s2)]
+        got = [bool(np.linalg.norm(pos - s, axis=1).min() < 0.3) for s in (s1, s2, centre)]
         assert got == kept, case
-        assert obj.num_atoms == 13 + sum(kept), case
+        assert obj.num_atoms == 12 + sum(kept), case
         assert np.linalg.norm(pos - gt.numpy()[1], axis=1).min() < 0.3, f"{case}: a weak real atom is kept"
         c = rec.cand_history[-1]
-        assert c["n_removed_classifier"] == 2 - sum(kept) and c["rm_capped"] == (max_frac is not None), case
+        assert c["n_removed_classifier"] == 3 - sum(kept), case
+        assert c["rm_capped"] == (max_frac is not None), case
+    # the bright removal is logged (position, p, amplitude / median, neighbours)
+    assert c["n_removed_bright"] == 1 and c["n_bright_low_coord"] == 1, "s2 kept for its coordination"
+    ((x, y, z, p, amp_rel, n_nb),) = c["bright_removed"]
+    assert np.linalg.norm(np.array([x, y, z]) - centre) < 0.3, "the logged position"
+    assert (p, n_nb) == (0.05, 12) and amp_rel > 0.9, "the logged p, neighbours and amplitude"
+    # an atom put back on the bright-removed site (as the add model may) is recorded, and removed again
+    it0 = c["iteration"]
+    obj.add_atoms(torch.as_tensor(centre[None], dtype=torch.float32))
+    rec.reconstruct(num_iter=1, learn_pose=False, densify=dp)
+    c = rec.cand_history[-1]
+    assert c["n_bright_sites_reoccupied"] == 1 and c["bright_sites_removed_at"] == [it0]
+    assert c["n_removed_bright"] == 1, "the refilled site is removed again"
 
 
 def test_classifier_options_at_their_defaults_reproduce_the_residual_bookkeeping(cubocta_series):
